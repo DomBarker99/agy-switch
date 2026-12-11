@@ -1,0 +1,14 @@
+# Build outputs
+*.dylib
+*.so
+*.dll
+*.h
+*.a
+*.test
+*.out
+# Logs and local files
+*.log
+.DS_Store
+# Credentials: never commit sign-in or token files
+*.json
+!testdata/*.json
