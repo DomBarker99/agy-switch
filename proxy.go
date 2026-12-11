@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -61,6 +64,13 @@ type switchProxy struct {
 	upstreams upstreams
 	transport http.RoundTripper
 	logFn     func(path string, accountIndex int, authIndex string, status int)
+
+	wallMu       sync.RWMutex
+	expectedAuth []byte
+	expectedHash [sha256.Size]byte
+	hasSecret    bool
+	boundPort    int
+	boundAddr    string
 }
 
 func newSwitchProxy(pool *accountPool, ups upstreams, transport http.RoundTripper, logFn func(string, int, string, int)) *switchProxy {
@@ -73,6 +83,104 @@ func newSwitchProxy(pool *accountPool, ups upstreams, transport http.RoundTrippe
 		transport: transport,
 		logFn:     logFn,
 	}
+}
+
+func (p *switchProxy) SetCallerSecret(secret string) {
+	p.wallMu.Lock()
+	p.setCallerSecretLocked(secret)
+	p.wallMu.Unlock()
+}
+
+func (p *switchProxy) SetCallerWall(secret string, boundPort int, boundAddr string) {
+	p.wallMu.Lock()
+	p.setCallerSecretLocked(secret)
+	p.boundPort = boundPort
+	p.boundAddr = boundAddr
+	p.wallMu.Unlock()
+}
+
+func (p *switchProxy) setCallerSecretLocked(secret string) {
+	if validateCallerSecret(secret) != nil {
+		p.expectedAuth = nil
+		p.expectedHash = [sha256.Size]byte{}
+		p.hasSecret = false
+		return
+	}
+	auth := []byte("Bearer " + secret)
+	p.expectedAuth = auth
+	p.expectedHash = sha256.Sum256(auth)
+	p.hasSecret = true
+}
+
+func (p *switchProxy) checkCallerAuth(r *http.Request) bool {
+	p.wallMu.RLock()
+	hasSecret := p.hasSecret
+	expectedAuth := p.expectedAuth
+	expectedHash := p.expectedHash
+	p.wallMu.RUnlock()
+
+	if !hasSecret || len(expectedAuth) == 0 {
+		return false
+	}
+	var authVals []string
+	for k, vals := range r.Header {
+		if strings.EqualFold(k, "authorization") {
+			authVals = append(authVals, vals...)
+		}
+	}
+	if len(authVals) != 1 {
+		return false
+	}
+	got := []byte(authVals[0])
+	gotHash := sha256.Sum256(got)
+	if subtle.ConstantTimeCompare(gotHash[:], expectedHash[:]) != 1 {
+		return false
+	}
+	return subtle.ConstantTimeCompare(got, expectedAuth) == 1
+}
+
+func (p *switchProxy) effectiveListenTarget(r *http.Request) (int, string) {
+	p.wallMu.RLock()
+	port := p.boundPort
+	addr := p.boundAddr
+	p.wallMu.RUnlock()
+	if port > 0 {
+		return port, addr
+	}
+	if localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok && localAddr != nil && localAddr.Port > 0 && localAddr.IP.IsLoopback() {
+		return localAddr.Port, localAddr.String()
+	}
+	return 0, ""
+}
+
+func isAllowedHost(host string, boundPort int, boundAddr string) bool {
+	if host == "" || boundPort <= 0 {
+		return false
+	}
+	portStr := strconv.Itoa(boundPort)
+	if host == "127.0.0.1:"+portStr || host == "[::1]:"+portStr || strings.EqualFold(host, "localhost:"+portStr) {
+		return true
+	}
+	if boundAddr != "" && host == boundAddr {
+		return true
+	}
+	return false
+}
+
+func hasBrowserMark(h http.Header) bool {
+	for k, vals := range h {
+		if len(vals) == 0 {
+			continue
+		}
+		lk := strings.ToLower(k)
+		switch {
+		case lk == "origin", lk == "cookie", lk == "referer":
+			return true
+		case strings.HasPrefix(lk, "sec-fetch-"):
+			return true
+		}
+	}
+	return false
 }
 
 func (p *switchProxy) logRequest(path string, accountIndex int, authIndex string, status int) {
@@ -109,6 +217,36 @@ func hasDotDotSegment(path string) bool {
 func (p *switchProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqPath := r.URL.Path
 
+	if !p.checkCallerAuth(r) {
+		w.Header().Set("Connection", "close")
+		w.WriteHeader(http.StatusForbidden)
+		p.logRequest(reqPath, -1, "", http.StatusForbidden)
+		return
+	}
+
+	boundPort, boundAddr := p.effectiveListenTarget(r)
+	if !isAllowedHost(r.Host, boundPort, boundAddr) {
+		w.Header().Set("Connection", "close")
+		w.WriteHeader(http.StatusForbidden)
+		p.logRequest(reqPath, -1, "", http.StatusForbidden)
+		return
+	}
+
+	if hasBrowserMark(r.Header) {
+		w.Header().Set("Connection", "close")
+		w.WriteHeader(http.StatusForbidden)
+		p.logRequest(reqPath, -1, "", http.StatusForbidden)
+		return
+	}
+
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Connection", "close")
+		w.Header().Set("Allow", "GET, POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		p.logRequest(reqPath, -1, "", http.StatusMethodNotAllowed)
+		return
+	}
+
 	targetBase := p.routeTarget(reqPath)
 	if targetBase == nil {
 		w.WriteHeader(http.StatusNotFound)
@@ -140,20 +278,16 @@ func (p *switchProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	info := inspectJSONBody(rawBody)
 
-	acc, err := p.pool.Pick(info.ConversationID)
+	acc, err := p.pool.Pick(info.ConversationID, info.Model)
 	if err != nil {
-		if errors.Is(err, errAllAccountsResting) {
-			w.Header().Set("Retry-After", strconv.Itoa(p.pool.SoonestWakeSeconds()))
-			w.WriteHeader(http.StatusTooManyRequests)
-			p.logRequest(reqPath, -1, "", http.StatusTooManyRequests)
-			return
-		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 		p.logRequest(reqPath, -1, "", http.StatusServiceUnavailable)
 		return
 	}
 
 	var resp *http.Response
+	var respPrefix []byte
+	var respPrefixErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		outBody := patchProjectInBody(rawBody, info, acc.ProjectID)
 		outReq, buildErr := buildUpstreamRequest(r, targetBase, outBody, acc.AccessToken)
@@ -172,27 +306,34 @@ func (p *switchProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
+			prefix, readErr := readUpTo(resp.Body, maxQuotaSniffBytes)
+			ref := classifyRefusalResponse(resp.StatusCode, resp.Header, prefix, p.pool.Now())
+			restDur := p.pool.RestDurationFor(ref)
 			if attempt == 0 {
-				nextAcc, ok := p.pool.RestAndPickNext(info.ConversationID, acc.AuthIndex)
+				nextAcc, ok := p.pool.RestAndPickNext(info.ConversationID, info.Model, acc.AuthIndex, restDur)
 				if ok {
 					_ = resp.Body.Close()
 					acc = nextAcc
 					continue
 				}
 				// No other non-resting account: pass this 429 through as-is.
+				respPrefix = prefix
+				respPrefixErr = readErr
 				break
 			}
 			// Already retried once: rest this account too and pass 429 through.
-			p.pool.MarkResting(acc.AuthIndex)
+			p.pool.MarkRestingFor(acc.AuthIndex, info.Model, restDur)
+			respPrefix = prefix
+			respPrefixErr = readErr
 			break
 		}
 		break
 	}
 	defer resp.Body.Close()
 
-	// Copy response headers minus hop-by-hop headers.
+	// Copy response headers minus hop-by-hop and Access-Control-* headers.
 	dstHeader := w.Header()
-	copyFilteredHeaders(dstHeader, resp.Header)
+	copyFilteredResponseHeaders(dstHeader, resp.Header)
 	if _, hasCT := resp.Header["Content-Type"]; !hasCT {
 		dstHeader["Content-Type"] = nil
 	}
@@ -201,31 +342,73 @@ func (p *switchProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	_ = rc.Flush()
 
-	sniffer := newResponseQuotaSniffer(resp.StatusCode, resp.Header)
-	defer sniffer.Close()
+	var sniffer *responseQuotaSniffer
+	if resp.StatusCode != http.StatusTooManyRequests {
+		sniffer = newResponseQuotaSniffer(resp.StatusCode, resp.Header, p.pool.Now)
+		defer sniffer.Close()
+	}
 
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
-		buf := make([]byte, 32*1024)
-		for {
-			n, readErr := resp.Body.Read(buf)
-			if n > 0 {
-				sniffer.Write(buf[:n])
-				if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-					break
-				}
+		writeOK := true
+		if len(respPrefix) > 0 {
+			if _, writeErr := w.Write(respPrefix); writeErr != nil {
+				writeOK = false
+			} else {
 				_ = rc.Flush()
 			}
-			if readErr != nil {
-				break
+		}
+		if writeOK && respPrefixErr == nil {
+			buf := make([]byte, 32*1024)
+			for {
+				n, readErr := resp.Body.Read(buf)
+				if n > 0 {
+					if sniffer != nil {
+						sniffer.Write(buf[:n])
+					}
+					if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+						break
+					}
+					_ = rc.Flush()
+				}
+				if readErr != nil {
+					break
+				}
 			}
 		}
 	}
 
-	if resp.StatusCode != http.StatusTooManyRequests && sniffer.QuotaExhausted() {
-		p.pool.MarkResting(acc.AuthIndex)
+	if sniffer != nil {
+		if ref := sniffer.Refusal(); ref.Kind != refusalNone {
+			p.pool.MarkRestingFor(acc.AuthIndex, info.Model, p.pool.RestDurationFor(ref))
+		}
 	}
 
 	p.logRequest(reqPath, acc.ListIndex, acc.AuthIndex, resp.StatusCode)
+}
+
+func readUpTo(r io.Reader, limit int) ([]byte, error) {
+	if r == nil || limit <= 0 {
+		return nil, io.EOF
+	}
+	var buf bytes.Buffer
+	tmp := make([]byte, 4096)
+	for buf.Len() < limit {
+		want := limit - buf.Len()
+		if want > len(tmp) {
+			want = len(tmp)
+		}
+		n, err := r.Read(tmp[:want])
+		if n > 0 {
+			buf.Write(tmp[:n])
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf.Bytes(), io.EOF
+			}
+			return buf.Bytes(), err
+		}
+	}
+	return buf.Bytes(), nil
 }
 
 func buildUpstreamRequest(r *http.Request, targetBase *url.URL, outBody []byte, accessToken string) (*http.Request, error) {
@@ -277,6 +460,25 @@ func copyFilteredHeaders(dst, src http.Header) {
 			continue
 		}
 		if _, listed := connTokens[lk]; listed {
+			continue
+		}
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		dst[k] = cp
+	}
+}
+
+func copyFilteredResponseHeaders(dst, src http.Header) {
+	connTokens := connectionHeaderTokens(src)
+	for k, vals := range src {
+		lk := strings.ToLower(k)
+		if isHopByHopHeader(lk) {
+			continue
+		}
+		if _, listed := connTokens[lk]; listed {
+			continue
+		}
+		if strings.HasPrefix(lk, "access-control-") {
 			continue
 		}
 		cp := make([]string, len(vals))

@@ -47,13 +47,18 @@ type convEntry struct {
 	authIndex string
 }
 
+type restKey struct {
+	authIndex string
+	model     string // empty means whole-account rest (request had no model)
+}
+
 type accountPool struct {
 	refreshMu sync.Mutex
 
 	mu          sync.Mutex
 	accounts    []account
 	lastRefresh time.Time
-	restUntil   map[string]time.Time
+	restUntil   map[restKey]time.Time
 	restDur     time.Duration
 	convOrder   *list.List
 	convMap     map[string]*list.Element
@@ -69,7 +74,7 @@ func newAccountPool(restDuration time.Duration) *accountPool {
 		restDuration = time.Duration(defaultRestSeconds) * time.Second
 	}
 	return &accountPool{
-		restUntil:       make(map[string]time.Time),
+		restUntil:       make(map[restKey]time.Time),
 		restDur:         restDuration,
 		convOrder:       list.New(),
 		convMap:         make(map[string]*list.Element),
@@ -78,6 +83,30 @@ func newAccountPool(restDuration time.Duration) *accountPool {
 		expiryLead:      defaultExpiryLead,
 		maxConvs:        defaultMaxConvs,
 	}
+}
+
+func (p *accountPool) Now() time.Time {
+	p.mu.Lock()
+	fn := p.now
+	p.mu.Unlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
+}
+
+func (p *accountPool) DefaultRestDuration() time.Duration {
+	p.mu.Lock()
+	d := p.restDur
+	p.mu.Unlock()
+	if d <= 0 {
+		return time.Duration(defaultRestSeconds) * time.Second
+	}
+	return d
+}
+
+func (p *accountPool) RestDurationFor(ref refusalInfo) time.Duration {
+	return computeRestDuration(ref, p.DefaultRestDuration())
 }
 
 func (p *accountPool) SetRestDuration(d time.Duration) {
@@ -90,46 +119,29 @@ func (p *accountPool) SetRestDuration(d time.Duration) {
 }
 
 func (p *accountPool) MarkResting(authIndex string) {
-	if authIndex == "" {
+	p.MarkRestingFor(authIndex, "", p.DefaultRestDuration())
+}
+
+func (p *accountPool) MarkRestingFor(authIndex, model string, d time.Duration) {
+	if authIndex == "" || d <= 0 {
 		return
 	}
+	model = strings.TrimSpace(model)
 	p.mu.Lock()
-	p.restUntil[authIndex] = p.now().Add(p.restDur)
+	p.restUntil[restKey{authIndex: authIndex, model: model}] = p.now().Add(d)
 	p.mu.Unlock()
 }
 
-func (p *accountPool) SoonestWakeSeconds() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := p.now()
-	var soonest time.Time
-	for _, acc := range p.accounts {
-		until, ok := p.restUntil[acc.AuthIndex]
-		if !ok || !now.Before(until) {
-			continue
-		}
-		if soonest.IsZero() || until.Before(soonest) {
-			soonest = until
-		}
-	}
-	if soonest.IsZero() {
-		return 1
-	}
-	secs := int(math.Ceil(soonest.Sub(now).Seconds()))
-	if secs < 1 {
-		return 1
-	}
-	return secs
-}
-
-// Pick selects the account for convID (or current account if convID is empty).
+// Pick selects the account for convID and model (or current account if convID is empty).
+// When every account is resting for model, Pick selects the account whose rest ends soonest
+// rather than refusing on its own.
 // Refreshes accounts from CPA at most every refreshInterval (30s) before choosing,
 // and forces one re-read whenever the chosen account's token is within expiryLead (2m) of expiry.
-func (p *accountPool) Pick(convID string) (account, error) {
+func (p *accountPool) Pick(convID, model string) (account, error) {
 	refreshed, _ := p.refreshIfNeeded(false)
 
 	p.mu.Lock()
-	acc, err := p.pickLocked(convID, "")
+	acc, err := p.pickLocked(convID, model, "", true)
 	lead := p.expiryLead
 	now := p.now()
 	p.mu.Unlock()
@@ -140,7 +152,7 @@ func (p *accountPool) Pick(convID string) (account, error) {
 	if !refreshed && acc.nearExpiry(now, lead) {
 		_, _ = p.refreshIfNeeded(true)
 		p.mu.Lock()
-		acc, err = p.pickLocked(convID, "")
+		acc, err = p.pickLocked(convID, model, "", true)
 		p.mu.Unlock()
 		if err != nil {
 			return account{}, err
@@ -149,14 +161,16 @@ func (p *accountPool) Pick(convID string) (account, error) {
 	return acc, nil
 }
 
-// RestAndPickNext marks failedAuthIndex resting and chooses the next non-resting account
+// RestAndPickNext marks failedAuthIndex resting for model (or the whole account when model
+// is empty) for duration d and chooses the next non-resting account for model
 // (updating convID's sticky binding if convID is non-empty).
-func (p *accountPool) RestAndPickNext(convID, failedAuthIndex string) (account, bool) {
+func (p *accountPool) RestAndPickNext(convID, model, failedAuthIndex string, d time.Duration) (account, bool) {
+	model = strings.TrimSpace(model)
 	p.mu.Lock()
-	if failedAuthIndex != "" {
-		p.restUntil[failedAuthIndex] = p.now().Add(p.restDur)
+	if failedAuthIndex != "" && d > 0 {
+		p.restUntil[restKey{authIndex: failedAuthIndex, model: model}] = p.now().Add(d)
 	}
-	acc, err := p.pickLocked(convID, failedAuthIndex)
+	acc, err := p.pickLocked(convID, model, failedAuthIndex, false)
 	lead := p.expiryLead
 	now := p.now()
 	p.mu.Unlock()
@@ -167,7 +181,7 @@ func (p *accountPool) RestAndPickNext(convID, failedAuthIndex string) (account, 
 	if acc.nearExpiry(now, lead) {
 		_, _ = p.refreshIfNeeded(true)
 		p.mu.Lock()
-		acc, err = p.pickLocked(convID, failedAuthIndex)
+		acc, err = p.pickLocked(convID, model, failedAuthIndex, false)
 		p.mu.Unlock()
 		if err != nil {
 			return account{}, false
@@ -210,10 +224,11 @@ func (p *accountPool) refreshIfNeeded(force bool) (bool, error) {
 	return true, nil
 }
 
-func (p *accountPool) pickLocked(convID, excludeAuthIndex string) (account, error) {
+func (p *accountPool) pickLocked(convID, model, excludeAuthIndex string, allowRestingFallback bool) (account, error) {
 	if len(p.accounts) == 0 {
 		return account{}, errNoAccounts
 	}
+	model = strings.TrimSpace(model)
 	now := p.now()
 	for k, until := range p.restUntil {
 		if !now.Before(until) {
@@ -224,7 +239,7 @@ func (p *accountPool) pickLocked(convID, excludeAuthIndex string) (account, erro
 	if convID != "" {
 		if elem, ok := p.convMap[convID]; ok {
 			entry := elem.Value.(*convEntry)
-			if entry.authIndex != excludeAuthIndex && !p.isRestingLocked(entry.authIndex, now) {
+			if entry.authIndex != excludeAuthIndex && !p.isRestingLocked(entry.authIndex, model, now) {
 				if acc, exists := p.findAccountLocked(entry.authIndex); exists {
 					p.convOrder.MoveToBack(elem)
 					return acc, nil
@@ -234,7 +249,7 @@ func (p *accountPool) pickLocked(convID, excludeAuthIndex string) (account, erro
 	}
 
 	for _, acc := range p.accounts {
-		if acc.AuthIndex == excludeAuthIndex || p.isRestingLocked(acc.AuthIndex, now) {
+		if acc.AuthIndex == excludeAuthIndex || p.isRestingLocked(acc.AuthIndex, model, now) {
 			continue
 		}
 		if convID != "" {
@@ -243,12 +258,57 @@ func (p *accountPool) pickLocked(convID, excludeAuthIndex string) (account, erro
 		return acc, nil
 	}
 
-	return account{}, errAllAccountsResting
+	if !allowRestingFallback {
+		return account{}, errAllAccountsResting
+	}
+
+	var soonestAcc account
+	var soonestUntil time.Time
+	found := false
+	for _, acc := range p.accounts {
+		if acc.AuthIndex == excludeAuthIndex {
+			continue
+		}
+		until, resting := p.restUntilLocked(acc.AuthIndex, model, now)
+		if !resting {
+			soonestAcc = acc
+			found = true
+			break
+		}
+		if !found || until.Before(soonestUntil) {
+			soonestAcc = acc
+			soonestUntil = until
+			found = true
+		}
+	}
+	if !found {
+		return account{}, errAllAccountsResting
+	}
+	if convID != "" {
+		p.pinConversationLocked(convID, soonestAcc.AuthIndex)
+	}
+	return soonestAcc, nil
 }
 
-func (p *accountPool) isRestingLocked(authIndex string, now time.Time) bool {
-	until, ok := p.restUntil[authIndex]
-	return ok && now.Before(until)
+// restUntilLocked returns the effective rest deadline for authIndex on model.
+// A whole-account rest (model == "") applies to every model; a model-specific rest
+// applies only to that model.
+func (p *accountPool) restUntilLocked(authIndex, model string, now time.Time) (time.Time, bool) {
+	var until time.Time
+	if u, ok := p.restUntil[restKey{authIndex: authIndex, model: ""}]; ok && now.Before(u) {
+		until = u
+	}
+	if model != "" {
+		if u, ok := p.restUntil[restKey{authIndex: authIndex, model: model}]; ok && now.Before(u) && u.After(until) {
+			until = u
+		}
+	}
+	return until, !until.IsZero()
+}
+
+func (p *accountPool) isRestingLocked(authIndex, model string, now time.Time) bool {
+	_, resting := p.restUntilLocked(authIndex, model, now)
+	return resting
 }
 
 func (p *accountPool) findAccountLocked(authIndex string) (account, bool) {

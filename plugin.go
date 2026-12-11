@@ -176,7 +176,12 @@ func pluginRegistration() registration {
 					Name:        "rest_seconds",
 					Type:        "integer",
 					Default:     defaultRestSeconds,
-					Description: "Seconds an account rests after a 429 or quota-exhausted error (default: 3600).",
+					Description: "Fallback seconds an account rests after a quota-used-up refusal when Google names no reset delay (default: 3600).",
+				},
+				{
+					Name:        "caller_secret",
+					Type:        "string",
+					Description: "Required shared secret (at least 32 characters) expected in Authorization: Bearer <caller_secret>.",
 				},
 			},
 		},
@@ -257,14 +262,23 @@ func (s *switchService) handleMethod(method string, request []byte) ([]byte, err
 }
 
 func (s *switchService) applyConfig(cfg pluginConfig) error {
+	if err := validateCallerSecret(cfg.CallerSecret); err != nil {
+		return err
+	}
+	validatedListen, err := validateLoopbackListen(cfg.Listen)
+	if err != nil {
+		return err
+	}
+	cfg.Listen = validatedListen
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.pool.SetRestDuration(cfg.restDuration())
-	s.cfg = cfg
-
 	// Keep existing listener running if already serving on the same configured or bound address.
 	if s.server != nil && (s.configured == cfg.Listen || s.listenAddr == cfg.Listen) {
+		s.pool.SetRestDuration(cfg.restDuration())
+		s.proxy.SetCallerSecret(cfg.CallerSecret)
+		s.cfg = cfg
 		return nil
 	}
 
@@ -280,6 +294,10 @@ func (s *switchService) applyConfig(cfg pluginConfig) error {
 
 	// Only stop the old listener after the new loopback bind succeeds.
 	s.stopServerLocked()
+
+	s.pool.SetRestDuration(cfg.restDuration())
+	s.proxy.SetCallerWall(cfg.CallerSecret, tcpAddr.Port, tcpAddr.String())
+	s.cfg = cfg
 
 	var protos http.Protocols
 	protos.SetHTTP1(true)

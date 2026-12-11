@@ -15,16 +15,16 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 
 	// 1. Non-loopback listen must be refused on plugin.register.
 	badReq, _ := json.Marshal(map[string]any{
-		"config_yaml":    []byte("listen: \"0.0.0.0:0\"\n"),
+		"config_yaml":    []byte("listen: \"0.0.0.0:0\"\ncaller_secret: \"" + testCallerSecret + "\"\n"),
 		"schema_version": 12,
 	})
 	if _, err := svc.handleMethod("plugin.register", badReq); err == nil {
 		t.Fatalf("plugin.register with non-loopback address succeeded, want error")
 	}
 
-	// 2. Valid loopback listen on plugin.register starts HTTP/1.1 listener and returns valid schema 12 registration.
+	// 2. Valid loopback listen and caller_secret on plugin.register starts HTTP/1.1 listener and returns valid schema 12 registration.
 	regReq, _ := json.Marshal(map[string]any{
-		"config_yaml":    []byte("listen: \"127.0.0.1:0\"\nrest_seconds: 90\n"),
+		"config_yaml":    []byte("listen: \"127.0.0.1:0\"\nrest_seconds: 90\ncaller_secret: \"" + testCallerSecret + "\"\n"),
 		"schema_version": 12,
 	})
 	rawResp, err := svc.handleMethod("plugin.register", regReq)
@@ -51,6 +51,23 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		if v == "" {
 			t.Errorf("metadata.%s is empty (CPA validPlugin requires it)", field)
 		}
+	}
+	if reg.Metadata["Version"] != "0.1.0" {
+		t.Errorf("metadata.Version = %v, want 0.1.0", reg.Metadata["Version"])
+	}
+	foundSecretField := false
+	if fields, ok := reg.Metadata["ConfigFields"].([]any); ok {
+		for _, item := range fields {
+			if m, ok := item.(map[string]any); ok && m["Name"] == "caller_secret" {
+				foundSecretField = true
+				if m["Default"] != nil {
+					t.Errorf("caller_secret ConfigField must not set a Default, got %v", m["Default"])
+				}
+			}
+		}
+	}
+	if !foundSecretField {
+		t.Errorf("metadata.ConfigFields missing caller_secret")
 	}
 	// Only management_api capability should be true; nothing else.
 	if mgmt, _ := reg.Capabilities["management_api"].(bool); !mgmt {
@@ -83,13 +100,22 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		t.Errorf("expected no management routes/resources, got routes=%d resources=%d", len(mgmtReg.Routes), len(mgmtReg.Resources))
 	}
 
-	// 4. Listener is actually serving on loopback and answers 404 to unknown path.
+	// 4. Listener is actually serving on loopback: unauthenticated request gets 403, authenticated unknown path gets 404.
 	addr := svc.ListenAddr()
 	if addr == "" {
 		t.Fatalf("ListenAddr() is empty after plugin.register")
 	}
 	client := &http.Client{Transport: newTestTransport()}
-	resp, err := client.Get("http://" + addr + "/unknown")
+	respUnauth, err := client.Get("http://" + addr + "/unknown")
+	if err != nil {
+		t.Fatalf("unauthenticated GET http://%s/unknown failed: %v", addr, err)
+	}
+	_ = respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusForbidden {
+		t.Fatalf("unauthenticated status = %d, want 403", respUnauth.StatusCode)
+	}
+
+	resp, err := authedGet(client, "http://"+addr+"/unknown")
 	if err != nil {
 		t.Fatalf("GET http://%s/unknown failed: %v", addr, err)
 	}
@@ -101,21 +127,24 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 	// 4.5. plugin.reconfigure rejects invalid non-loopback config without killing running server,
 	// and updates rest_seconds when valid.
 	badReconf, _ := json.Marshal(map[string]any{
-		"config_yaml":    []byte("listen: \"0.0.0.0:9999\"\n"),
+		"config_yaml":    []byte("listen: \"0.0.0.0:9999\"\ncaller_secret: \"" + testCallerSecret + "\"\n"),
 		"schema_version": 12,
 	})
 	if _, err := svc.handleMethod("plugin.reconfigure", badReconf); err == nil {
 		t.Fatalf("plugin.reconfigure with non-loopback address succeeded, want error")
 	}
 	// Server must still be up after rejected reconfigure.
-	resp, err = client.Get("http://" + addr + "/unknown")
+	resp, err = authedGet(client, "http://"+addr+"/unknown")
 	if err != nil {
 		t.Fatalf("server died after rejected reconfigure: %v", err)
 	}
 	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status after rejected reconfigure = %d, want 404", resp.StatusCode)
+	}
 
 	goodReconf, _ := json.Marshal(map[string]any{
-		"config_yaml":    []byte("listen: \"" + addr + "\"\nrest_seconds: 45\n"),
+		"config_yaml":    []byte("listen: \"" + addr + "\"\nrest_seconds: 45\ncaller_secret: \"" + testCallerSecret + "\"\n"),
 		"schema_version": 12,
 	})
 	if _, err := svc.handleMethod("plugin.reconfigure", goodReconf); err != nil {

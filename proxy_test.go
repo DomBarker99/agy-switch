@@ -41,6 +41,33 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 	return u
 }
 
+func newTestSwitchProxy(pool *accountPool, ups upstreams, transport http.RoundTripper, logFn func(string, int, string, int)) *switchProxy {
+	p := newSwitchProxy(pool, ups, transport, logFn)
+	p.SetCallerSecret(testCallerSecret)
+	return p
+}
+
+func authedGet(client *http.Client, rawURL string) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+testCallerSecret)
+	return client.Do(req)
+}
+
+func authedPost(client *http.Client, rawURL, contentType string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodPost, rawURL, body)
+	if err != nil {
+		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	req.Header.Set("Authorization", "Bearer "+testCallerSecret)
+	return client.Do(req)
+}
+
 func TestProxyRoutingPrefixesAnd404(t *testing.T) {
 	now := time.Date(2026, 12, 11, 1, 0, 0, 0, time.UTC)
 	fh := &fakeHost{
@@ -74,7 +101,7 @@ func TestProxyRoutingPrefixesAnd404(t *testing.T) {
 
 	pool := newAccountPool(time.Hour)
 	pool.now = func() time.Time { return now }
-	proxy := newSwitchProxy(pool, upstreams{
+	proxy := newTestSwitchProxy(pool, upstreams{
 		cloudCode: mustParseURL(t, cloudSrv.URL),
 		aiCode:    mustParseURL(t, aiSrv.URL),
 		userInfo:  mustParseURL(t, userSrv.URL),
@@ -86,7 +113,7 @@ func TestProxyRoutingPrefixesAnd404(t *testing.T) {
 	client := &http.Client{Transport: newTestTransport()}
 
 	// 1. /v1internal:* with query
-	resp, err := client.Post(proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json", strings.NewReader(`{"metadata":{}}`))
+	resp, err := authedPost(client, proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json", strings.NewReader(`{"metadata":{}}`))
 	if err != nil {
 		t.Fatalf("v1internal request failed: %v", err)
 	}
@@ -97,7 +124,7 @@ func TestProxyRoutingPrefixesAnd404(t *testing.T) {
 	}
 
 	// 2. /v1alpha:*
-	resp, err = client.Get(proxySrv.URL + "/v1alpha:fetchConfig?foo=bar")
+	resp, err = authedGet(client, proxySrv.URL+"/v1alpha:fetchConfig?foo=bar")
 	if err != nil {
 		t.Fatalf("v1alpha request failed: %v", err)
 	}
@@ -108,7 +135,7 @@ func TestProxyRoutingPrefixesAnd404(t *testing.T) {
 	}
 
 	// 3. /oauth2/v2/userinfo
-	resp, err = client.Get(proxySrv.URL + "/oauth2/v2/userinfo")
+	resp, err = authedGet(client, proxySrv.URL+"/oauth2/v2/userinfo")
 	if err != nil {
 		t.Fatalf("userinfo request failed: %v", err)
 	}
@@ -120,7 +147,7 @@ func TestProxyRoutingPrefixesAnd404(t *testing.T) {
 
 	// 4. Anything else -> 404 from plugin itself.
 	for _, unknownPath := range []string{"/", "/v1/models", "/v1beta:generateContent", "/oauth2/v2/userinfo/extra", "/v1internal:foo/../bar"} {
-		resp, err = client.Get(proxySrv.URL + unknownPath)
+		resp, err = authedGet(client, proxySrv.URL+unknownPath)
 		if err != nil {
 			t.Fatalf("GET %s failed: %v", unknownPath, err)
 		}
@@ -173,7 +200,7 @@ func TestProxyHeadersInAndOutExact(t *testing.T) {
 	pool := newAccountPool(time.Hour)
 	pool.now = func() time.Time { return now }
 	targetURL := mustParseURL(t, cloudSrv.URL)
-	proxy := newSwitchProxy(pool, upstreams{
+	proxy := newTestSwitchProxy(pool, upstreams{
 		cloudCode: targetURL,
 		aiCode:    targetURL,
 		userInfo:  targetURL,
@@ -187,7 +214,7 @@ func TestProxyHeadersInAndOutExact(t *testing.T) {
 	// Request 1: full agy-style headers + hop-by-hop headers to drop.
 	const agyUA = "antigravity/cli/1.5.28 (aidev_client; os_type=darwin; arch=arm64; cl=1040625269; auth_method=consumer)"
 	req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1internal:loadCodeAssist", strings.NewReader(`{"metadata":{"ideType":"ANTIGRAVITY"}}`))
-	req.Header.Set("Authorization", "Bearer placeholder-from-agy")
+	req.Header.Set("Authorization", "Bearer "+testCallerSecret)
 	req.Header.Set("User-Agent", agyUA)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept-Encoding", "gzip")
@@ -266,6 +293,7 @@ func TestProxyHeadersInAndOutExact(t *testing.T) {
 
 	// Request 2: no User-Agent and no Accept-Encoding sent -> upstream must NOT receive Go's default User-Agent or Accept-Encoding!
 	req2, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/v1alpha:fetchConfig", nil)
+	req2.Header.Set("Authorization", "Bearer "+testCallerSecret)
 	req2.Header["User-Agent"] = []string{""} // suppress test client's own default UA
 	resp2, err := client.Do(req2)
 	if err != nil {
@@ -307,14 +335,14 @@ func TestProxyBodyProjectPatchOnlyWhenDiffers(t *testing.T) {
 	pool := newAccountPool(time.Hour)
 	pool.now = func() time.Time { return now }
 	targetURL := mustParseURL(t, cloudSrv.URL)
-	proxy := newSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
+	proxy := newTestSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 	client := &http.Client{Transport: newTestTransport()}
 
 	// Case 1: matching project -> byte-identical!
 	same := []byte("{\"z\": 1.00, \"project\":  \"proj-account-0\", \"a\": \"<tag>\"}\n")
-	resp, err := client.Post(proxySrv.URL+"/v1internal:fetchAvailableModels", "application/json", bytes.NewReader(same))
+	resp, err := authedPost(client, proxySrv.URL+"/v1internal:fetchAvailableModels", "application/json", bytes.NewReader(same))
 	if err != nil {
 		t.Fatalf("case 1 request failed: %v", err)
 	}
@@ -326,7 +354,7 @@ func TestProxyBodyProjectPatchOnlyWhenDiffers(t *testing.T) {
 	// Case 2: differing project -> only that value replaced, every other byte intact!
 	diff := []byte("{\"z\": 1.00, \"project\":  \"aicode-consumers\", \"nested\": {\"project\": \"aicode-consumers\"}, \"a\": \"<tag>\"}\n")
 	want := []byte("{\"z\": 1.00, \"project\":  \"proj-account-0\", \"nested\": {\"project\": \"aicode-consumers\"}, \"a\": \"<tag>\"}\n")
-	resp, err = client.Post(proxySrv.URL+"/v1internal:fetchAvailableModels", "application/json", bytes.NewReader(diff))
+	resp, err = authedPost(client, proxySrv.URL+"/v1internal:fetchAvailableModels", "application/json", bytes.NewReader(diff))
 	if err != nil {
 		t.Fatalf("case 2 request failed: %v", err)
 	}
@@ -365,12 +393,12 @@ func TestProxyStreamingArrivesBeforeUpstreamFinishes(t *testing.T) {
 	pool := newAccountPool(time.Hour)
 	pool.now = func() time.Time { return now }
 	targetURL := mustParseURL(t, cloudSrv.URL)
-	proxy := newSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
+	proxy := newTestSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 
 	client := &http.Client{Transport: newTestTransport()}
-	resp, err := client.Post(proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json", strings.NewReader(`{"project":"proj-0"}`))
+	resp, err := authedPost(client, proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json", strings.NewReader(`{"project":"proj-0"}`))
 	if err != nil {
 		t.Fatalf("SSE request failed: %v", err)
 	}
@@ -479,13 +507,13 @@ func TestProxy429RestAndSingleRetryAndMidStreamPassthrough(t *testing.T) {
 	pool := newAccountPool(time.Hour)
 	pool.now = func() time.Time { return now }
 	targetURL := mustParseURL(t, cloudSrv.URL)
-	proxy := newSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
+	proxy := newTestSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 	client := &http.Client{Transport: newTestTransport()}
 
 	// Part 1: Pre-byte 429 on tok-0 -> rests idx-0 -> retries ONCE on tok-1 (with proj-1 patched!) -> returns 200.
-	resp, err := client.Post(proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json",
+	resp, err := authedPost(client, proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json",
 		strings.NewReader(`{"project":"aicode-consumers","sessionId":"conv-retry"}`))
 	if err != nil {
 		t.Fatalf("retry-once request failed: %v", err)
@@ -512,7 +540,7 @@ func TestProxy429RestAndSingleRetryAndMidStreamPassthrough(t *testing.T) {
 	calls = nil
 	mu.Unlock()
 
-	resp, err = client.Post(proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json",
+	resp, err = authedPost(client, proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json",
 		strings.NewReader(`{"project":"aicode-consumers","sessionId":"conv-retry"}`))
 	if err != nil {
 		t.Fatalf("midstream-429 request failed: %v", err)
@@ -534,7 +562,7 @@ func TestProxy429RestAndSingleRetryAndMidStreamPassthrough(t *testing.T) {
 	mu.Unlock()
 
 	// Next request for conv-retry must move to idx-2 (tok-2) because idx-1 rested after the mid-stream 429.
-	resp, err = client.Post(proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json",
+	resp, err = authedPost(client, proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json",
 		strings.NewReader(`{"project":"aicode-consumers","sessionId":"conv-retry"}`))
 	if err != nil {
 		t.Fatalf("post-midstream request failed: %v", err)
@@ -556,7 +584,7 @@ func TestProxy429RestAndSingleRetryAndMidStreamPassthrough(t *testing.T) {
 	mode = "both-429"
 	calls = nil
 	mu.Unlock()
-	resp, err = client.Post(proxySrv.URL+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{"metadata":{}}`))
+	resp, err = authedPost(client, proxySrv.URL+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{"metadata":{}}`))
 	if err != nil {
 		t.Fatalf("both-429 request failed: %v", err)
 	}
@@ -591,14 +619,14 @@ func TestProxyConversationStickinessAcrossRequests(t *testing.T) {
 	pool := newAccountPool(10 * time.Minute)
 	pool.now = func() time.Time { return now }
 	targetURL := mustParseURL(t, cloudSrv.URL)
-	proxy := newSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
+	proxy := newTestSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 	client := &http.Client{Transport: newTestTransport()}
 
 	send := func(body string) string {
 		t.Helper()
-		resp, err := client.Post(proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json", strings.NewReader(body))
+		resp, err := authedPost(client, proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json", strings.NewReader(body))
 		if err != nil {
 			t.Fatalf("request failed: %v", err)
 		}
@@ -655,14 +683,14 @@ func TestProxyBodySizeLimit32MiB(t *testing.T) {
 	pool := newAccountPool(time.Hour)
 	pool.now = func() time.Time { return now }
 	targetURL := mustParseURL(t, cloudSrv.URL)
-	proxy := newSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
+	proxy := newTestSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 	client := &http.Client{Transport: newTestTransport()}
 
 	// Exact 32 MiB body -> accepted (200).
 	exact := bytes.Repeat([]byte("a"), maxBodyBytes)
-	resp, err := client.Post(proxySrv.URL+"/v1internal:loadCodeAssist", "application/octet-stream", bytes.NewReader(exact))
+	resp, err := authedPost(client, proxySrv.URL+"/v1internal:loadCodeAssist", "application/octet-stream", bytes.NewReader(exact))
 	if err != nil {
 		t.Fatalf("32 MiB request failed: %v", err)
 	}
@@ -674,7 +702,7 @@ func TestProxyBodySizeLimit32MiB(t *testing.T) {
 
 	// 32 MiB + 1 byte -> 413 from plugin, upstream NOT called!
 	tooBig := bytes.Repeat([]byte("a"), maxBodyBytes+1)
-	resp, err = client.Post(proxySrv.URL+"/v1internal:loadCodeAssist", "application/octet-stream", bytes.NewReader(tooBig))
+	resp, err = authedPost(client, proxySrv.URL+"/v1internal:loadCodeAssist", "application/octet-stream", bytes.NewReader(tooBig))
 	if err != nil {
 		t.Fatalf("32 MiB+1 request failed: %v", err)
 	}
@@ -699,6 +727,7 @@ func TestProxyBodySizeLimit32MiB(t *testing.T) {
 		_ = pw.Close()
 	}()
 	req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1internal:loadCodeAssist", pr)
+	req.Header.Set("Authorization", "Bearer "+testCallerSecret)
 	req.ContentLength = -1
 	resp, err = client.Do(req)
 	if err != nil {
@@ -719,7 +748,8 @@ func TestProxyLoggingNoTokenEmailHeaderOrBody(t *testing.T) {
 		secretEmail  = "private.owner@example.com"
 		secretHeader = "SECRET_HEADER_VALUE_XYZ"
 		secretBody   = "SECRET_PROMPT_BODY_CONTENT"
-		clientToken  = "CLIENT_PLACEHOLDER_TOKEN_ABC"
+		clientToken  = "CLIENT_PLACEHOLDER_TOKEN_ABC_0123456789"
+		wrongToken   = "WRONG_CALLER_TOKEN_XYZ_0123456789ABCDEF"
 	)
 	now := time.Date(2026, 12, 11, 1, 0, 0, 0, time.UTC)
 	fh := &fakeHost{
@@ -739,6 +769,7 @@ func TestProxyLoggingNoTokenEmailHeaderOrBody(t *testing.T) {
 	pool.now = func() time.Time { return now }
 	targetURL := mustParseURL(t, cloudSrv.URL)
 	proxy := newSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
+	proxy.SetCallerSecret(clientToken)
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 	client := &http.Client{Transport: newTestTransport()}
@@ -752,16 +783,26 @@ func TestProxyLoggingNoTokenEmailHeaderOrBody(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	// Also send a 404 request to verify 404 logs cleanly too.
-	resp404, err := client.Get(proxySrv.URL + "/not-a-valid-route")
+	// Also send an authenticated 404 request and a refused 403 request to verify neither leaks secrets.
+	req404, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/not-a-valid-route", nil)
+	req404.Header.Set("Authorization", "Bearer "+clientToken)
+	resp404, err := client.Do(req404)
 	if err != nil {
 		t.Fatalf("404 request failed: %v", err)
 	}
 	_ = resp404.Body.Close()
 
+	req403, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/oauth2/v2/userinfo", nil)
+	req403.Header.Set("Authorization", "Bearer "+wrongToken)
+	resp403, err := client.Do(req403)
+	if err != nil {
+		t.Fatalf("403 request failed: %v", err)
+	}
+	_ = resp403.Body.Close()
+
 	logs := fh.logSnapshot()
-	if len(logs) != 2 {
-		t.Fatalf("got %d host.log calls, want 2 (one per request)", len(logs))
+	if len(logs) != 3 {
+		t.Fatalf("got %d host.log calls, want 3 (one per request)", len(logs))
 	}
 
 	// Verify first log has path, account_index, status.
@@ -778,7 +819,7 @@ func TestProxyLoggingNoTokenEmailHeaderOrBody(t *testing.T) {
 
 	// Verify NO log line contains any secret!
 	rawLogs, _ := json.Marshal(logs)
-	for _, secret := range []string{secretToken, secretEmail, secretHeader, secretBody, clientToken, "dontlog"} {
+	for _, secret := range []string{secretToken, secretEmail, secretHeader, secretBody, clientToken, wrongToken, "dontlog"} {
 		if strings.Contains(string(rawLogs), secret) {
 			t.Errorf("host.log leaked forbidden string %q in logs: %s", secret, string(rawLogs))
 		}
@@ -816,13 +857,13 @@ func TestProxyNon429QuotaErrorRestsAccountAndPassesThrough(t *testing.T) {
 	pool := newAccountPool(time.Hour)
 	pool.now = func() time.Time { return now }
 	targetURL := mustParseURL(t, cloudSrv.URL)
-	proxy := newSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
+	proxy := newTestSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 	client := &http.Client{Transport: newTestTransport()}
 
 	// First request gets 403 QUOTA_EXHAUSTED: passed through as-is (no retry), AND idx-0 rests.
-	resp, err := client.Post(proxySrv.URL+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{"metadata":{}}`))
+	resp, err := authedPost(client, proxySrv.URL+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{"metadata":{}}`))
 	if err != nil {
 		t.Fatalf("req 1 failed: %v", err)
 	}
@@ -833,7 +874,7 @@ func TestProxyNon429QuotaErrorRestsAccountAndPassesThrough(t *testing.T) {
 	}
 
 	// Second request moves to idx-1 because idx-0 rested.
-	resp, err = client.Post(proxySrv.URL+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{"metadata":{}}`))
+	resp, err = authedPost(client, proxySrv.URL+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{"metadata":{}}`))
 	if err != nil {
 		t.Fatalf("req 2 failed: %v", err)
 	}
@@ -889,13 +930,14 @@ func TestProxyGzippedSSEPassesThroughRawBytesAndRestsOnMidStream429(t *testing.T
 	pool := newAccountPool(time.Hour)
 	pool.now = func() time.Time { return now }
 	targetURL := mustParseURL(t, cloudSrv.URL)
-	proxy := newSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
+	proxy := newTestSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 	client := &http.Client{Transport: newTestTransport()}
 
 	// Request 1: raw gzipped SSE bytes arrive unchanged (not decompressed by proxy), and idx-0 rests.
 	req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", strings.NewReader(`{"project":"proj-0"}`))
+	req.Header.Set("Authorization", "Bearer "+testCallerSecret)
 	req.Header.Set("Accept-Encoding", "gzip")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -908,7 +950,7 @@ func TestProxyGzippedSSEPassesThroughRawBytesAndRestsOnMidStream429(t *testing.T
 	}
 
 	// Request 2: must move to idx-1 because gzipped mid-stream 429 rested idx-0.
-	resp, err = client.Post(proxySrv.URL+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{"metadata":{}}`))
+	resp, err = authedPost(client, proxySrv.URL+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{"metadata":{}}`))
 	if err != nil {
 		t.Fatalf("req 2 failed: %v", err)
 	}
@@ -940,13 +982,13 @@ func TestProxyNoAccounts503AllResting429AndConcurrentRace(t *testing.T) {
 	pool := newAccountPool(time.Hour)
 	pool.now = func() time.Time { return now }
 	targetURL := mustParseURL(t, cloudSrv.URL)
-	proxy := newSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
+	proxy := newTestSwitchProxy(pool, upstreams{cloudCode: targetURL, aiCode: targetURL, userInfo: targetURL}, newTestTransport(), emitHostLog)
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 	client := &http.Client{Transport: newTestTransport()}
 
 	// 0 accounts -> 503 without hitting upstream.
-	resp, err := client.Post(proxySrv.URL+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{}`))
+	resp, err := authedPost(client, proxySrv.URL+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatalf("0-accounts request failed: %v", err)
 	}
@@ -958,7 +1000,8 @@ func TestProxyNoAccounts503AllResting429AndConcurrentRace(t *testing.T) {
 		t.Fatalf("upstream hit with 0 accounts")
 	}
 
-	// Add 2 accounts, advance past 30s so pool refreshes, then rest both -> 429 with Retry-After, no upstream hit.
+	// Add 2 accounts, advance past 30s so pool refreshes, then rest both -> plugin STILL sends upstream
+	// on the soonest-waking account (never refuses on its own) and passes upstream's answer through.
 	fh.mu.Lock()
 	fh.entries = []fakeAuthEntry{
 		makeAntigravityEntry("idx-0", "u0@example.com", "tok-0", "proj-0", now.Add(time.Hour), false),
@@ -966,19 +1009,20 @@ func TestProxyNoAccounts503AllResting429AndConcurrentRace(t *testing.T) {
 	}
 	fh.mu.Unlock()
 	now = now.Add(31 * time.Second)
-	pool.MarkResting("idx-0")
-	pool.MarkResting("idx-1")
+	pool.MarkRestingFor("idx-0", "", time.Hour)
+	pool.MarkRestingFor("idx-1", "", 10*time.Second)
 
-	resp, err = client.Post(proxySrv.URL+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{}`))
+	resp, err = authedPost(client, proxySrv.URL+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatalf("all-resting request failed: %v", err)
 	}
+	allRestBody, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" {
-		t.Fatalf("all resting: status=%d Retry-After=%q, want 429 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
+	if resp.StatusCode != http.StatusOK || string(allRestBody) != `{"ok":true}` {
+		t.Fatalf("all resting: status=%d body=%q, want upstream 200 pass-through", resp.StatusCode, string(allRestBody))
 	}
-	if hits.Load() != 0 {
-		t.Fatalf("upstream hit while all accounts resting")
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want 1 (all-resting request must still go upstream)", hits.Load())
 	}
 
 	// Wake accounts up and run 16 concurrent requests under -race.
@@ -990,7 +1034,7 @@ func TestProxyNoAccounts503AllResting429AndConcurrentRace(t *testing.T) {
 		go func(n int) {
 			defer wg.Done()
 			body := fmt.Sprintf(`{"project":"aicode-consumers","sessionId":"conv-%d"}`, n%4)
-			r, err := client.Post(proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json", strings.NewReader(body))
+			r, err := authedPost(client, proxySrv.URL+"/v1internal:streamGenerateContent?alt=sse", "application/json", strings.NewReader(body))
 			if err != nil {
 				errCh <- err
 				return
